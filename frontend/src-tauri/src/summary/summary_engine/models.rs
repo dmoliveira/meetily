@@ -80,6 +80,11 @@ impl SamplingParams {
         }
     }
 
+    /// Gemma 4 instruct preset, matching the established Gemma sampling behavior.
+    pub fn gemma4_instruct(stop_tokens: Vec<String>) -> Self {
+        Self::gemma3_instruct(stop_tokens)
+    }
+
     /// Normalize built-in presets to the subset supported by llama-helper.
     pub fn sanitize_for_llama_helper(&self) -> Self {
         let temperature = if self.temperature.is_finite() {
@@ -189,6 +194,19 @@ pub fn get_available_models() -> Vec<ModelDef> {
             sampling: SamplingParams::qwen35_summary(vec!["<|im_end|>".to_string()]),
             description: "High-quality Qwen 3.5 model for built-in summaries. Best local Qwen option in the current lineup.".to_string(),
         },
+        // Gemma 4 12B - optional high-quality alternative; keep Qwen as the default.
+        ModelDef {
+            name: "gemma4:12b".to_string(),
+            display_name: "Gemma 4 12B (High Quality)".to_string(),
+            gguf_file: "gemma-4-12b-it-qat-q4_0.gguf".to_string(),
+            template: "gemma4".to_string(),
+            download_url: "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/resolve/29d097773436b69ff9feafd636ab4cf873786537/gemma-4-12b-it-qat-q4_0.gguf".to_string(),
+            size_mb: 6652,
+            context_size: 32768,
+            layer_count: 48,
+            sampling: SamplingParams::gemma4_instruct(vec!["<turn|>".to_string()]),
+            description: "Optional local 12B summary model. The download is about 7 GB and inference needs ample memory.".to_string(),
+        },
         // Gemma 3 4B - Legacy alternative retained for users who prefer Gemma output.
         ModelDef {
             name: "gemma3:4b".to_string(),
@@ -260,6 +278,16 @@ pub const GEMMA3_TEMPLATE: &str = "\
 <start_of_turn>model
 ";
 
+/// Gemma 4 template matching the published no-thinking generation prefix.
+pub const GEMMA4_TEMPLATE: &str = "\
+<|turn>system
+{system_prompt}<turn|>
+<|turn>user
+{user_prompt}<turn|>
+<|turn>model
+<|channel>thought
+<channel|>";
+
 /// Qwen 3.5 non-thinking chat template format.
 /// This starts the assistant turn with an empty think block so generation begins
 /// in direct-response mode for summaries.
@@ -279,6 +307,15 @@ fn escape_user_prompt_control_markers(user_prompt: &str) -> String {
     user_prompt
         .replace("<|im_start|>", "< |im_start| >")
         .replace("<|im_end|>", "< |im_end| >")
+        .replace("<|turn>", "< |turn >")
+        .replace("<turn|>", "< turn| >")
+        .replace("<|tool_call>", "< |tool_call >")
+        .replace("<tool_call|>", "< tool_call| >")
+        .replace("<|tool_response>", "< |tool_response >")
+        .replace("<tool_response|>", "< tool_response| >")
+        .replace("<|channel>", "< |channel >")
+        .replace("<channel|>", "< channel| >")
+        .replace("<|think|>", "< |think| >")
         .replace("<start_of_turn>", "< start_of_turn >")
         .replace("<end_of_turn>", "< end_of_turn >")
         .replace("<think>", "< think >")
@@ -301,6 +338,7 @@ pub fn format_prompt(
 ) -> Result<String> {
     let template = match template_name {
         "gemma3" => GEMMA3_TEMPLATE,
+        "gemma4" => GEMMA4_TEMPLATE,
         "qwen3.5_nonthinking" => QWEN35_NONTHINKING_TEMPLATE,
         _ => return Err(anyhow!("Unknown template: {}", template_name)),
     };
@@ -393,6 +431,28 @@ mod tests {
     }
 
     #[test]
+    fn gemma4_model_uses_pinned_artifact_metadata_without_changing_default() {
+        let model = get_model_by_name("gemma4:12b").expect("Gemma 4 12B should be registered");
+
+        assert_eq!(get_default_model().name, "qwen3.5:2b");
+        assert_eq!(model.display_name, "Gemma 4 12B (High Quality)");
+        assert_eq!(model.gguf_file, "gemma-4-12b-it-qat-q4_0.gguf");
+        assert_eq!(model.template, "gemma4");
+        assert_eq!(
+            model.download_url,
+            "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/resolve/29d097773436b69ff9feafd636ab4cf873786537/gemma-4-12b-it-qat-q4_0.gguf"
+        );
+        assert!(!model.download_url.contains("/resolve/main/"));
+        assert_eq!(model.size_mb, 6652);
+        assert_eq!(model.context_size, 32768);
+        assert_eq!(model.layer_count, 48);
+        assert_eq!(
+            model.sampling,
+            SamplingParams::gemma4_instruct(vec!["<turn|>".to_string()])
+        );
+    }
+
+    #[test]
     fn qwen35_nonthinking_template_formats_prompt() {
         let formatted = format_prompt("qwen3.5_nonthinking", "system rules", "summarize this").unwrap();
 
@@ -432,6 +492,25 @@ mod tests {
         assert!(formatted.contains("literal < start_of_turn > and < end_of_turn >"));
         assert_eq!(formatted.matches("<start_of_turn>").count(), 3);
         assert_eq!(formatted.matches("<end_of_turn>").count(), 2);
+    }
+
+    #[test]
+    fn gemma4_template_formats_turns_and_escapes_user_control_markers() {
+        let formatted = format_prompt(
+            "gemma4",
+            "system rules",
+            "literal <|turn> and <turn|>, <|channel> and <channel|>, <|tool_call> and <tool_call|>, <|think|>",
+        )
+        .unwrap();
+
+        assert!(formatted.contains("<|turn>system\nsystem rules<turn|>"));
+        assert!(formatted.contains("<|turn>user\n"));
+        assert!(formatted.ends_with("<|turn>model\n<|channel>thought\n<channel|>"));
+        assert!(formatted.contains(
+            "literal < |turn > and < turn| >, < |channel > and < channel| >, < |tool_call > and < tool_call| >, < |think| >"
+        ));
+        assert_eq!(formatted.matches("<|turn>").count(), 3);
+        assert_eq!(formatted.matches("<turn|>").count(), 2);
     }
 
     #[test]

@@ -37,6 +37,7 @@ enum Request {
         repeat_penalty: Option<f32>,
         penalty_last_n: Option<i32>,
         stop_tokens: Option<Vec<String>>,
+        suppress_control_tokens: Option<bool>,
     },
 }
 
@@ -193,6 +194,7 @@ pub async fn generate_with_builtin(
         repeat_penalty: Some(sampling.repeat_penalty),
         penalty_last_n: Some(sampling.penalty_last_n),
         stop_tokens: Some(sampling.stop_tokens),
+        suppress_control_tokens: Some(model_def.template == "gemma4"),
     };
 
     let request_json = serde_json::to_string(&request)?;
@@ -317,6 +319,7 @@ mod tests {
             repeat_penalty: Some(1.05),
             penalty_last_n: Some(256),
             stop_tokens: Some(vec!["<end_of_turn>".to_string()]),
+            suppress_control_tokens: Some(true),
         };
 
         let json = serde_json::to_string(&request).unwrap();
@@ -328,6 +331,7 @@ mod tests {
         assert!(json.contains("\"frequency_penalty\":0.0"));
         assert!(json.contains("\"repeat_penalty\":1.05"));
         assert!(json.contains("\"penalty_last_n\":256"));
+        assert!(json.contains("\"suppress_control_tokens\":true"));
     }
 
     #[test]

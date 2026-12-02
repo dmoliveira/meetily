@@ -13,6 +13,8 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{AddBos, LlamaModel};
+use llama_cpp_2::token::{logit_bias::LlamaLogitBias, LlamaToken};
+use llama_cpp_2::token_type::LlamaTokenAttr;
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -36,6 +38,7 @@ enum Request {
         repeat_penalty: Option<f32>,
         penalty_last_n: Option<i32>,
         stop_tokens: Option<Vec<String>>,
+        suppress_control_tokens: Option<bool>,
     },
     Ping,
     Shutdown,
@@ -283,6 +286,7 @@ struct ModelState {
     model: Option<LlamaModel>,
     model_path: Option<PathBuf>,
     context_size: u32,
+    suppressed_token_biases: Vec<LlamaLogitBias>,
     last_activity: Arc<AtomicU64>,
 }
 
@@ -294,6 +298,7 @@ impl ModelState {
             model: None,
             model_path: None,
             context_size: 2048,
+            suppressed_token_biases: Vec::new(),
             last_activity: Arc::new(AtomicU64::new(Self::current_timestamp())),
         })
     }
@@ -336,6 +341,7 @@ impl ModelState {
         let model = LlamaModel::load_from_file(&self.backend, model_path.clone(), &model_params)
             .with_context(|| format!("unable to load model at {:?}", model_path))?;
 
+        self.suppressed_token_biases = build_suppressed_token_biases(&model);
         self.model = Some(model);
         self.model_path = Some(model_path);
         self.context_size = context_size;
@@ -351,6 +357,7 @@ impl ModelState {
         max_tokens: i32,
         sampling: SamplingConfig,
         stop_tokens: Vec<String>,
+        suppress_control_tokens: bool,
     ) -> Result<String> {
         let start_time = Instant::now();
         let model = self.model.as_ref().context("Model not loaded")?;
@@ -410,41 +417,32 @@ impl ModelState {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u32;
-        let sampler = if sampling.temperature <= 0.0 {
-            if sampling.uses_penalties() {
-                LlamaSampler::chain_simple([
-                    LlamaSampler::penalties(
-                        sampling.penalty_last_n,
-                        sampling.repeat_penalty,
-                        sampling.frequency_penalty,
-                        sampling.presence_penalty,
-                    ),
-                    LlamaSampler::greedy(),
-                ])
-            } else {
-                LlamaSampler::chain_simple([LlamaSampler::greedy()])
-            }
-        } else if sampling.uses_penalties() {
-            LlamaSampler::chain_simple([
-                LlamaSampler::penalties(
-                    sampling.penalty_last_n,
-                    sampling.repeat_penalty,
-                    sampling.frequency_penalty,
-                    sampling.presence_penalty,
-                ),
-                LlamaSampler::top_k(sampling.top_k),
-                LlamaSampler::top_p(sampling.top_p, 1),
-                LlamaSampler::temp(sampling.temperature),
-                LlamaSampler::dist(seed),
-            ])
+        let mut sampler_chain = Vec::with_capacity(5);
+        if suppress_control_tokens && !self.suppressed_token_biases.is_empty() {
+            sampler_chain.push(LlamaSampler::logit_bias(
+                model.n_vocab(),
+                &self.suppressed_token_biases,
+            ));
+        }
+
+        if sampling.uses_penalties() {
+            sampler_chain.push(LlamaSampler::penalties(
+                sampling.penalty_last_n,
+                sampling.repeat_penalty,
+                sampling.frequency_penalty,
+                sampling.presence_penalty,
+            ));
+        }
+
+        if sampling.temperature <= 0.0 {
+            sampler_chain.push(LlamaSampler::greedy());
         } else {
-            LlamaSampler::chain_simple([
-                LlamaSampler::top_k(sampling.top_k),
-                LlamaSampler::top_p(sampling.top_p, 1),
-                LlamaSampler::temp(sampling.temperature),
-                LlamaSampler::dist(seed),
-            ])
-        };
+            sampler_chain.push(LlamaSampler::top_k(sampling.top_k));
+            sampler_chain.push(LlamaSampler::top_p(sampling.top_p, 1));
+            sampler_chain.push(LlamaSampler::temp(sampling.temperature));
+            sampler_chain.push(LlamaSampler::dist(seed));
+        }
+        let sampler = LlamaSampler::chain_simple(sampler_chain);
         let mut sampler = pin!(sampler);
 
         loop {
@@ -534,6 +532,23 @@ impl ModelState {
     }
 }
 
+fn build_suppressed_token_biases(model: &LlamaModel) -> Vec<LlamaLogitBias> {
+    (0..model.n_vocab())
+        .map(LlamaToken::new)
+        .filter(|token| {
+            if model.is_eog_token(*token) {
+                return false;
+            }
+
+            let attrs = model.token_attr(*token);
+            attrs.contains(LlamaTokenAttr::Control)
+                || attrs.contains(LlamaTokenAttr::Unknown)
+                || attrs.contains(LlamaTokenAttr::Unused)
+        })
+        .map(|token| LlamaLogitBias::new(token, -1.0e9))
+        .collect()
+}
+
 // ============================================================================
 // Main Loop with Keep-Alive Protocol
 // ============================================================================
@@ -600,6 +615,7 @@ fn main() -> Result<()> {
                         repeat_penalty,
                         penalty_last_n,
                         stop_tokens,
+                        suppress_control_tokens,
                     }) => {
                         let max_tokens = max_tokens.unwrap_or(512);
                         let context_size = context_size.unwrap_or(2048);
@@ -614,6 +630,7 @@ fn main() -> Result<()> {
                             penalty_last_n,
                         );
                         let stop_tokens = stop_tokens.unwrap_or_else(Vec::new);
+                        let suppress_control_tokens = suppress_control_tokens.unwrap_or(false);
 
                         // Load model if path provided
                         if let Some(path_str) = model_path {
@@ -633,6 +650,7 @@ fn main() -> Result<()> {
                             max_tokens,
                             sampling,
                             stop_tokens,
+                            suppress_control_tokens,
                         ) {
                             Ok(text) => {
                                 send_response(&Response::Response { text, error: None })?;
@@ -689,6 +707,7 @@ mod tests {
             frequency_penalty,
             repeat_penalty,
             penalty_last_n,
+            suppress_control_tokens,
             ..
         } = request else {
             panic!("expected generate request");
@@ -709,6 +728,21 @@ mod tests {
         assert_eq!(sampling.repeat_penalty, 1.0);
         assert_eq!(sampling.penalty_last_n, 0);
         assert!(!sampling.uses_penalties());
+        assert!(!suppress_control_tokens.unwrap_or(false));
+    }
+
+    #[test]
+    fn generate_request_can_enable_control_token_suppression() {
+        let json = r#"{"type":"generate","prompt":"summarize","suppress_control_tokens":true}"#;
+        let request: Request = serde_json::from_str(json).unwrap();
+        let Request::Generate {
+            suppress_control_tokens,
+            ..
+        } = request else {
+            panic!("expected generate request");
+        };
+
+        assert_eq!(suppress_control_tokens, Some(true));
     }
 
     #[test]
